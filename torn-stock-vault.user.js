@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         VaultPilot
 // @namespace    https://github.com/sLurpiixD/torn-stock-vault
-// @version      0.3.11
+// @version      0.3.12
 // @description  Put a share of each deposit toward a stock benefit, protect your progress, and preview gains or losses after fees before you sell.
 // @author       sLurpiixD
 // Original Smart Stock Vault by Noobler: https://greasyfork.org/en/scripts/564798-smart-stock-vault
@@ -4770,8 +4770,8 @@ P&L: ${formatMoney(trade.pnl)}`)) {
                         <option value="worst_roi" ${vaultConfig.withdrawStrategy === "worst_roi" ? "selected" : ""}>Worst ROI First</option>
                         <option value="best_performers" ${vaultConfig.withdrawStrategy === "best_performers" ? "selected" : ""}>Best Performers</option>
                     </select>
-                <label><input id="vault-profit-rebal" type="checkbox" ${vaultConfig.profitFirstRebalance ? "checked" : ""}> Rebalance sell order: Profitable First</label>
-                <label>Withdrawal loss policy <select id="vault-break-even" class="alfa-select">
+                <label style="display:block;margin:8px 0"><input id="vault-profit-rebal" type="checkbox" ${vaultConfig.profitFirstRebalance ? "checked" : ""}> Rebalance sell order: Profitable First</label>
+                <label style="display:block">Withdrawal loss policy <select id="vault-break-even" class="alfa-select">
                   <option value="any" ${!vaultConfig.breakEvenOnly && !vaultConfig.preferBreakEven ? "selected" : ""}>Allow sales at a loss</option>
                   <option value="strict" ${vaultConfig.breakEvenOnly ? "selected" : ""}>Only withdraw at break-even or better</option>
                   <option value="prefer" ${vaultConfig.preferBreakEven && !vaultConfig.breakEvenOnly ? "selected" : ""}>Prefer break-even, then cover the shortfall</option>
@@ -5133,8 +5133,8 @@ P&L: ${formatMoney(trade.pnl)}`)) {
                     <option value="worst_roi" ${vaultConfig.withdrawStrategy === "worst_roi" ? "selected" : ""}>Worst ROI First</option>
                     <option value="best_performers" ${vaultConfig.withdrawStrategy === "best_performers" ? "selected" : ""}>Best Performers (take profits)</option>
                 </select>
-                <label><input id="vault-profit-rebal" type="checkbox" ${vaultConfig.profitFirstRebalance ? "checked" : ""}> Rebalance sell order: Profitable First</label>
-                <label>Withdrawal loss policy <select id="vault-break-even" class="alfa-select">
+                <label style="display:block;margin:8px 0"><input id="vault-profit-rebal" type="checkbox" ${vaultConfig.profitFirstRebalance ? "checked" : ""}> Rebalance sell order: Profitable First</label>
+                <label style="display:block">Withdrawal loss policy <select id="vault-break-even" class="alfa-select">
                   <option value="any" ${!vaultConfig.breakEvenOnly && !vaultConfig.preferBreakEven ? "selected" : ""}>Allow sales at a loss</option>
                   <option value="strict" ${vaultConfig.breakEvenOnly ? "selected" : ""}>Only withdraw at break-even or better</option>
                   <option value="prefer" ${vaultConfig.preferBreakEven && !vaultConfig.breakEvenOnly ? "selected" : ""}>Prefer break-even, then cover the shortfall</option>
@@ -7689,8 +7689,25 @@ P&L: ${formatMoney(trade.pnl)}`)) {
       }
       setTimeout(() => status.html(""), 5e3);
     }
+    let withdrawalHoldings = {};
+    function currentHoldingBasis(stock, owned) {
+      if (!Number.isSafeInteger(owned) || owned <= 0 || Number(stock?.total_shares) !== owned) return null;
+      const lots = Object.values(stock.transactions || {}).map(tx => ({
+        shares: Number(tx?.shares), pricePerShare: Number(tx?.bought_price), timestamp: Number(tx?.time_bought)
+      })).sort((a, b) => a.timestamp - b.timestamp);
+      if (!lots.length || lots.some((lot, i) => !Number.isSafeInteger(lot.shares) || lot.shares <= 0 ||
+          !Number.isFinite(lot.pricePerShare) || lot.pricePerShare <= 0 ||
+          !Number.isSafeInteger(lot.timestamp) || lot.timestamp <= 0 ||
+          (i > 0 && lot.timestamp === lots[i-1].timestamp && lot.pricePerShare !== lots[i-1].pricePerShare)) ||
+          lots.reduce((sum, lot) => sum + lot.shares, 0) !== owned) return null;
+      return {totalShares: owned, lots};
+    }
+    function withdrawalBasis(symbol, owned) {
+      const live = withdrawalHoldings[symbol];
+      return live && live.totalShares === owned ? live : portfolioData.costBasis?.[symbol];
+    }
     function fifoWithdrawal(symbol, owned, price, shares) {
-      const basis = portfolioData.costBasis?.[symbol];
+      const basis = withdrawalBasis(symbol, owned);
       const lots = basis?.lots;
       if (!lots?.length || basis.totalShares !== owned || !Number.isFinite(price) || price <= 0 ||
           lots.some(lot => !Number.isSafeInteger(lot.shares) || lot.shares <= 0 ||
@@ -7738,7 +7755,7 @@ P&L: ${formatMoney(trade.pnl)}`)) {
       for (const row of capacity.remaining) {
         let skip = row.start, room = row.loose - row.start;
         const lots = [];
-        for (const lot of portfolioData.costBasis[row.symbol].lots) {
+        for (const lot of withdrawalBasis(row.symbol, row.owned).lots) {
           const offset = Math.min(skip, lot.shares);
           skip -= offset;
           const available = Math.min(room, lot.shares - offset);
@@ -7873,7 +7890,7 @@ P&L: ${formatMoney(trade.pnl)}`)) {
       const gaps = [];
       for (const stock of calculateVaultBreakdown()) {
         if (stock.isLocked || stock.looseShares <= 0) continue;
-        const basis = portfolioData.costBasis?.[stock.symbol];
+        const basis = withdrawalBasis(stock.symbol, stock.owned);
         const lots = Array.isArray(basis?.lots) ? basis.lots : [];
         const accounted = lots.reduce((n, lot) => n + (Number.isSafeInteger(lot.shares) && lot.shares > 0 &&
           Number.isFinite(lot.pricePerShare) && lot.pricePerShare > 0 ? lot.shares : 0), 0);
@@ -7886,9 +7903,24 @@ P&L: ${formatMoney(trade.pnl)}`)) {
     }
     let withdrawalSync = null;
     async function checkWithdrawalHistory(status) {
+      withdrawalHoldings = {};
       const gaps = withdrawalHistoryGaps();
       if (!gaps.length) return [];
       if (!localStorage.getItem("alfa_vault_apikey")) return ["Quick sync requires an API key.", ...gaps];
+      status.text("Checking current stock purchases…");
+      try {
+        const key = localStorage.getItem("alfa_vault_apikey");
+        const data = await tornApiFetch(`https://api.torn.com/user/?selections=stocks&key=${encodeURIComponent(key)}&ts=${Date.now()}`);
+        for (const [id, stock] of Object.entries(data?.stocks || {})) {
+          const symbol = STOCK_ID_MAP[id];
+          if (!symbol) continue;
+          const basis = currentHoldingBasis(stock, getOwnedShares(symbol));
+          if (basis) withdrawalHoldings[symbol] = basis;
+        }
+        if (!withdrawalHistoryGaps().length) return [];
+      } catch {
+        // Fall back to the transaction log when current purchases are unavailable.
+      }
       status.text("Checking recent stock transactions…");
       if (!withdrawalSync) {
         withdrawalSync = fetchStockTransactionLogs(false, null, 3).then(result => {
@@ -8318,7 +8350,11 @@ P&L: ${formatMoney(trade.pnl)}`)) {
       return plan;
     }
     function showHistoryNotice(history) {
-      if (history.length) $("<div>").addClass("rebal-warning").text(history.join(" · ")).prependTo("#alfa-modal-overlay .alfa-modal-body");
+      if (!history.length) return;
+      const details = $("<details>").addClass("rebal-warning");
+      $("<summary>").text(history[0]).appendTo(details);
+      for (const message of history.slice(1)) $("<div>").text(message).appendTo(details);
+      details.prependTo("#alfa-modal-overlay .alfa-modal-body");
     }
     function showWithdrawModal(plan, targetAmount, exclusions = [], history = [], choices = null, includeExtra = false) {
       const strict = !!(vaultConfig.breakEvenOnly || vaultConfig.preferBreakEven);
@@ -8418,7 +8454,7 @@ P&L: ${formatMoney(trade.pnl)}`)) {
             </div>
         </div>
         ${warningHtml}
-        ${exclusions.length ? `<div class="rebal-warning">${exclusions.join("<br>")}</div>` : ""}
+        ${exclusions.length ? `<details class="rebal-warning"><summary>Excluded shares by stock (${exclusions.length})</summary>${exclusions.join("<br>")}</details>` : ""}
         ${sellsHtml}
         <div class="rebal-warning">
             \u26A0\uFE0F Click the button to execute trades sequentially. Market prices may vary slightly.
