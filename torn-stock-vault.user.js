@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         VaultPilot
 // @namespace    https://github.com/sLurpiixD/torn-stock-vault
-// @version      0.3.12
+// @version      0.3.13
 // @description  Put a share of each deposit toward a stock benefit, protect your progress, and preview gains or losses after fees before you sell.
 // @author       sLurpiixD
 // Original Smart Stock Vault by Noobler: https://greasyfork.org/en/scripts/564798-smart-stock-vault
@@ -3672,7 +3672,7 @@ P&L: ${formatMoney(trade.pnl)}`)) {
           if (!useTypeFilter) {
             if (foundStocksThisPage === 0) {
               pagesWithNoStocks++;
-              if (pagesWithNoStocks >= maxPagesWithNoStocks && results.newTransactions > 0) {
+              if (!fullSync && pagesWithNoStocks >= maxPagesWithNoStocks && results.newTransactions > 0) {
                 if (statusCallback) {
                   statusCallback(`Reached end of stock history (${maxPagesWithNoStocks} pages with no stocks)`);
                 }
@@ -3939,7 +3939,16 @@ P&L: ${formatMoney(trade.pnl)}`)) {
       }
       return result;
     }
-    async function fullPortfolioSync(statusCallback = null) {
+    let fullSyncInFlight = null;
+    function fullPortfolioSync(statusCallback = null) {
+      if (!fullSyncInFlight) {
+        fullSyncInFlight = rebuildPortfolioHistory(statusCallback)
+          .catch(() => ({success: false, error: "Full sync interrupted"}))
+          .finally(() => { fullSyncInFlight = null; });
+      }
+      return fullSyncInFlight;
+    }
+    async function rebuildPortfolioHistory(statusCallback) {
       if (statusCallback) statusCallback("Starting full sync...");
       const result = await fetchStockTransactionLogs(true, statusCallback);
       if (!result.success) {
@@ -3954,8 +3963,11 @@ P&L: ${formatMoney(trade.pnl)}`)) {
         }
         return { success: false, error: "No transactions returned", keptExisting: true };
       }
-      portfolioData.transactions = allTransactions;
-      portfolioData.lastSyncTimestamp = allTransactions[allTransactions.length - 1].timestamp;
+      // Log pages can overlap. Retain previously seen trades outside the returned history.
+      const byId = new Map(portfolioData.transactions.map(tx => [tx.id, tx]));
+      for (const tx of allTransactions) byId.set(tx.id, tx);
+      portfolioData.transactions = [...byId.values()].sort((a, b) => a.timestamp - b.timestamp);
+      portfolioData.lastSyncTimestamp = portfolioData.transactions[portfolioData.transactions.length - 1].timestamp;
       recalculateCostBasis();
       portfolioData.lastFullSync = Date.now();
       savePortfolioData();
@@ -7902,6 +7914,8 @@ P&L: ${formatMoney(trade.pnl)}`)) {
       return gaps;
     }
     let withdrawalSync = null;
+    let lastWithdrawalFullAttempt = 0;
+    const withdrawalFullSyncCooldown = 5 * 60 * 1000;
     async function checkWithdrawalHistory(status) {
       withdrawalHoldings = {};
       const gaps = withdrawalHistoryGaps();
@@ -7928,11 +7942,20 @@ P&L: ${formatMoney(trade.pnl)}`)) {
           return result;
         }).catch(() => ({success: false})).finally(() => { withdrawalSync = null; });
       }
-      const result = await withdrawalSync;
+      await withdrawalSync;
       const remaining = withdrawalHistoryGaps();
       if (!remaining.length) return [];
-      const note = result.limited ? "Quick sync reached its page limit." : result.success ? "Purchase history still incomplete." : "Quick sync unavailable.";
-      return [note + " Check Portfolio P&L → Full Sync.", ...remaining];
+      const lastAttempt = Math.max(lastWithdrawalFullAttempt, portfolioData.lastFullSync || 0);
+      if (!fullSyncInFlight && Date.now() - lastAttempt < withdrawalFullSyncCooldown)
+        return ["Recent full sync attempt. Shares with unverified costs are still excluded.", ...remaining];
+      lastWithdrawalFullAttempt = Date.now();
+      status.text("Checking full stock transaction history…");
+      const full = await fullPortfolioSync(message => status.text(message));
+      const unresolved = withdrawalHistoryGaps();
+      if (!unresolved.length) return [];
+      const note = full.success ? "Full sync completed. Some purchase costs are still unverified." :
+        "Full sync could not finish. Shares with unverified costs are excluded.";
+      return [note, ...unresolved];
     }
     async function smartWithdraw(targetAmount) {
       if (vaultConfig.educationProtection) await refreshEducation();
