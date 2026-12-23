@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         VaultPilot
 // @namespace    https://github.com/sLurpiixD/torn-stock-vault
-// @version      0.4.0
+// @version      0.4.1
 // @description  Put a share of each deposit toward a stock benefit, protect your progress, and preview gains or losses after fees before you sell.
 // @author       sLurpiixD
 // Original Smart Stock Vault by Noobler: https://greasyfork.org/en/scripts/564798-smart-stock-vault
@@ -2934,6 +2934,7 @@ P&L: ${formatMoney(trade.pnl)}`)) {
         }
         let finalShares = 0;
         let finalEntry = entryInput;
+        let bought = false;
         if (mode === "track") {
           if (trackShares <= 0) {
             alert("Please enter number of shares to track");
@@ -2966,7 +2967,9 @@ P&L: ${formatMoney(trade.pnl)}`)) {
           $btn.prop("disabled", true).text("Buying...");
           $status.html('<span style="color:#ffb74d;">Buying ' + buyShares.toLocaleString() + " shares...</span>");
           try {
+            checkTradePreview(sym, tradePrice, buyShares);
             await postTradeAsync(sym, buyShares, "buyShares");
+            bought = true;
             finalShares = buyShares;
             finalEntry = tradePrice;
           } catch (e) {
@@ -3003,7 +3006,9 @@ P&L: ${formatMoney(trade.pnl)}`)) {
             $btn.prop("disabled", true).text("Buying...");
             $status.html('<span style="color:#ffb74d;">Buying ' + buyShares.toLocaleString() + " shares...</span>");
             try {
+              checkTradePreview(sym, tradePrice, buyShares);
               await postTradeAsync(sym, buyShares, "buyShares");
+              bought = true;
               finalShares = trackShares + buyShares;
               finalEntry = finalShares > 0 ? (trackShares * entryInput + buyShares * tradePrice) / finalShares : tradePrice;
             } catch (e) {
@@ -3021,12 +3026,17 @@ P&L: ${formatMoney(trade.pnl)}`)) {
           alert("Please enter a valid amount");
           return;
         }
-        addSwingPosition(sym, finalEntry, finalShares, targetPercent, stopPercent, notes, targetPrice, stopPrice);
-        closeModal();
-        updateVaultDisplay(true);
-        $("#swing-positions-list").html(renderSwingPositions());
-        bindSwingPositionActions();
-        updateSignalCardsForTrackedSymbol(sym);
+        try {
+          addSwingPosition(sym, finalEntry, finalShares, targetPercent, stopPercent, notes, targetPrice, stopPrice);
+          closeModal();
+          updateVaultDisplay(true);
+          $("#swing-positions-list").html(renderSwingPositions());
+          bindSwingPositionActions();
+          updateSignalCardsForTrackedSymbol(sym);
+        } catch (error) {
+          if (!bought) throw error;
+          reportConfirmedTradeError(error);
+        }
       });
       $("#pos-cancel").on("click", closeModal);
     }
@@ -3316,8 +3326,11 @@ P&L: ${formatMoney(trade.pnl)}`)) {
           $btn.prop("disabled", true).text("Selling...");
           $cancel.prop("disabled", true);
           $status.html('<span style="color:#ffb74d;">Placing sell order...</span>');
+          let sold = false;
           try {
-          await postTradeAsync(pos.symbol, toSell, "sellShares", pos);
+            checkTradePreview(pos.symbol, currentPrice);
+            await postTradeAsync(pos.symbol, toSell, "sellShares", pos);
+            sold = true;
             const sharesToClose2 = toSell >= totalShares ? null : toSell;
             closeSwingPosition(pos.id, currentPrice, exitReason, sharesToClose2);
             closeModal();
@@ -3326,6 +3339,12 @@ P&L: ${formatMoney(trade.pnl)}`)) {
             bindSwingPositionActions();
             refreshSwingJournal();
           } catch (e) {
+            if (sold) {
+              $cancel.prop("disabled", false);
+              $btn.text("Sale confirmed");
+              reportConfirmedTradeError(e);
+              return;
+            }
             console.error("Swing close sell error:", e);
             $status.html(`<span style="color:#ef5350;">Sell failed: ${e.message || e}</span>`);
             $btn.prop("disabled", !!e.uncertain).text("Close & Sell");
@@ -3726,6 +3745,7 @@ P&L: ${formatMoney(trade.pnl)}`)) {
     function recalculateCostBasis() {
       portfolioData.costBasis = {};
       portfolioData.realizedPL = 0;
+      const lastBuy = new Map();
       for (const tx of portfolioData.transactions) {
         const sym = tx.symbol;
         if (!portfolioData.costBasis[sym]) {
@@ -3741,11 +3761,19 @@ P&L: ${formatMoney(trade.pnl)}`)) {
         }
         const basis = portfolioData.costBasis[sym];
         if (tx.type === "buy") {
-          basis.lots.push({
+          const lot = {
             shares: tx.shares,
             pricePerShare: tx.pricePerShare,
             timestamp: tx.timestamp
-          });
+          };
+          // Keep the ambiguity even if a later sale consumes one of the tied lots.
+          const previous = lastBuy.get(sym);
+          if (previous && previous.timestamp === lot.timestamp &&
+              (previous.ambiguous || previous.pricePerShare !== lot.pricePerShare)) {
+            previous.ambiguous = lot.ambiguous = true;
+          }
+          lastBuy.set(sym, lot);
+          basis.lots.push(lot);
           basis.totalShares += tx.shares;
           basis.totalCost += tx.totalValue;
           basis.totalBought += tx.totalValue;
@@ -3848,7 +3876,6 @@ P&L: ${formatMoney(trade.pnl)}`)) {
         totalFees: 0,
         perStock: {},
         hasIncompleteData: false
-        // Flag when we have sells without matching buys
       };
       const allSymbols = /* @__PURE__ */ new Set([
         ...Object.keys(portfolioData.costBasis),
@@ -3868,33 +3895,12 @@ P&L: ${formatMoney(trade.pnl)}`)) {
         const currentValue = actualShares * currentPrice;
         if (actualShares <= 0 && basis.totalBought === 0 && basis.realizedPL === 0) continue;
         const trackedShares = Math.max(0, basis.totalShares);
-        let avgCostPerShare = 0;
-        let costBasisForHoldings = 0;
-        if (actualShares > 0 && basis.lots && basis.lots.length > 0) {
-          let sharesAccounted = 0;
-          for (const lot of basis.lots) {
-            if (sharesAccounted >= actualShares) break;
-            const lotShares = Math.min(lot.shares, actualShares - sharesAccounted);
-            costBasisForHoldings += lotShares * lot.pricePerShare;
-            sharesAccounted += lotShares;
-          }
-          if (actualShares > sharesAccounted) {
-            costBasisForHoldings += (actualShares - sharesAccounted) * currentPrice;
-          }
-          avgCostPerShare = actualShares > 0 ? costBasisForHoldings / actualShares : 0;
-        } else if (trackedShares > 0 && basis.totalCost > 0) {
-          avgCostPerShare = basis.totalCost / trackedShares;
-          if (actualShares <= trackedShares) {
-            costBasisForHoldings = actualShares * avgCostPerShare;
-          } else {
-            costBasisForHoldings = basis.totalCost + (actualShares - trackedShares) * currentPrice;
-          }
-        }
-        if (basis.totalShares < 0 || actualShares > 0 && trackedShares === 0 && basis.totalBought === 0) {
-          result.hasIncompleteData = true;
-        }
-        const unrealizedPL = currentValue - costBasisForHoldings;
-        const unrealizedPLPercent = costBasisForHoldings > 0 ? unrealizedPL / costBasisForHoldings * 100 : 0;
+        const incomplete = actualShares > 0 && !validHoldingBasis(basis, actualShares);
+        const costBasisForHoldings = incomplete ? null : actualShares > 0 ?
+          basis.lots.reduce((sum, lot) => sum + lot.shares * lot.pricePerShare, 0) : 0;
+        const avgCostPerShare = incomplete ? null : actualShares > 0 ? costBasisForHoldings / actualShares : 0;
+        const unrealizedPL = incomplete ? null : currentValue - costBasisForHoldings;
+        const unrealizedPLPercent = incomplete ? null : costBasisForHoldings > 0 ? unrealizedPL / costBasisForHoldings * 100 : 0;
         result.perStock[sym] = {
           shares: actualShares,
           trackedShares,
@@ -3907,15 +3913,20 @@ P&L: ${formatMoney(trade.pnl)}`)) {
           realizedPL: basis.realizedPL,
           totalBought: basis.totalBought,
           totalSold: basis.totalSold,
-          hasIncompleteData: basis.totalShares < 0 || actualShares > 0 && basis.totalBought === 0
+          hasIncompleteData: incomplete
         };
         if (actualShares > 0) {
-          result.totalCostBasis += costBasisForHoldings;
+          if (incomplete) result.hasIncompleteData = true;
+          else result.totalCostBasis += costBasisForHoldings;
           result.totalCurrentValue += currentValue;
         }
       }
-      result.unrealizedPL = result.totalCurrentValue - result.totalCostBasis;
-      result.unrealizedPLPercent = result.totalCostBasis > 0 ? result.unrealizedPL / result.totalCostBasis * 100 : 0;
+      if (result.hasIncompleteData) {
+        result.totalCostBasis = result.unrealizedPL = result.unrealizedPLPercent = null;
+      } else {
+        result.unrealizedPL = result.totalCurrentValue - result.totalCostBasis;
+        result.unrealizedPLPercent = result.totalCostBasis > 0 ? result.unrealizedPL / result.totalCostBasis * 100 : 0;
+      }
       for (const tx of portfolioData.transactions) {
         result.totalFees += stockSellFee(tx);
       }
@@ -4452,6 +4463,34 @@ P&L: ${formatMoney(trade.pnl)}`)) {
       }
       return signal;
     }
+    const dailyWindow = 30;
+    const dayMs = 86400000;
+    function recentDailyCandle(time) {
+      const now = Date.now();
+      // Daily candles may be stamped at the start of the last completed UTC day.
+      return Number.isFinite(time) && time <= now && time >= (Math.floor(now / dayMs) - 1) * dayMs;
+    }
+    function dailyHistory(rows) {
+      if (!Array.isArray(rows) || rows.length < dailyWindow) return null;
+      const history = [];
+      for (const row of rows) {
+        if (!Array.isArray(row) || row.length < 5) return null;
+        const stamp = Number(row[0]);
+        const time = stamp < 1e12 ? stamp * 1000 : stamp;
+        const prices = row.slice(1, 5).map(Number);
+        if (!Number.isSafeInteger(time) || !prices.every(n => Number.isFinite(n) && n > 0)) return null;
+        const [open, high, low, close] = prices;
+        if (high < Math.max(open, close) || low > Math.min(open, close)) return null;
+        history.push([time, ...prices, row[5]]);
+      }
+      history.sort((a, b) => a[0] - b[0]);
+      const windowRows = history.slice(-dailyWindow);
+      if (!recentDailyCandle(windowRows.at(-1)[0])) return null;
+      for (let i = 1; i < windowRows.length; i++) {
+        if (Math.floor(windowRows[i][0] / dayMs) !== Math.floor(windowRows[i - 1][0] / dayMs) + 1) return null;
+      }
+      return windowRows;
+    }
     async function analyzeStockForVault(symbol) {
       const cached = getCached(`analysis_${symbol}`, CACHE_TTL.analysis);
       if (freshSpreadAnalysis(cached)) {
@@ -4463,12 +4502,10 @@ P&L: ${formatMoney(trade.pnl)}`)) {
         return null;
       }
       try {
-        const ohlcResult = await fetchTornsyOHLC(symbol, "d1", 30);
-        if (!ohlcResult || !ohlcResult.data || ohlcResult.data.length === 0) {
-          return null;
-        }
-        const ohlcData = ohlcResult.data;
-        const currentPrice = parseFloat(ohlcData[ohlcData.length - 1][4] || ohlcData[ohlcData.length - 1][1]);
+        const ohlcResult = await fetchTornsyOHLC(symbol, "d1", dailyWindow);
+        const ohlcData = dailyHistory(ohlcResult?.data);
+        if (!ohlcData) return null;
+        const currentPrice = ohlcData.at(-1)[4];
         const sma7 = calculateSMA(ohlcData, 7);
         const sma14 = calculateSMA(ohlcData, 14);
         const sma30 = calculateSMA(ohlcData, Math.min(30, ohlcData.length));
@@ -4482,6 +4519,8 @@ P&L: ${formatMoney(trade.pnl)}`)) {
         const analysis = {
           symbol,
           price: currentPrice,
+          candleTime: ohlcData.at(-1)[0],
+          candleCount: ohlcData.length,
           sma7,
           sma14,
           sma30,
@@ -4958,9 +4997,6 @@ P&L: ${formatMoney(trade.pnl)}`)) {
       $("#vault-withdraw-strategy").on("change", function() {
         vaultConfig.withdrawStrategy = $(this).val();
       });
-      $("#vault-keep-amount").on("change keyup", function() {
-        vaultConfig.keepAmount = parseTornNumber($(this).val()) || 0;
-      });
       $("#settings-lock-blocks").on("change", function() {
         localStorage.setItem("alfa_vault_lock", $(this).is(":checked"));
       });
@@ -5043,6 +5079,7 @@ P&L: ${formatMoney(trade.pnl)}`)) {
       $("#vault-goal-share").on("input change", updateGoalControls);
       updateGoalControls();
       $("#settings-save").on("click", function() {
+        if (!applyKeepAmount($("#vault-keep-amount")[0])) return;
         const goalSymbol = $("#vault-block-goal").val();
         const goal = goalSymbol ? {symbol: goalSymbol, tier: Number($("#vault-goal-tier").val()), percent: Number($("#vault-goal-share").val())} : null;
         if (goal && !goalThreshold(goalSymbol, goal)) {
@@ -5230,9 +5267,6 @@ P&L: ${formatMoney(trade.pnl)}`)) {
         vaultConfig.withdrawStrategy = $(this).val();
         $("#withdraw-strategy-desc").text(withdrawDescs[vaultConfig.withdrawStrategy]);
       });
-      $("#vault-keep-amount").on("change keyup", function() {
-        vaultConfig.keepAmount = parseTornNumber($(this).val()) || 0;
-      });
       $("#vault-config-clear-cache").on("click", function() {
         if (confirm("Clear all cached Tornsy data?")) {
           clearVaultCache();
@@ -5242,6 +5276,7 @@ P&L: ${formatMoney(trade.pnl)}`)) {
         }
       });
       $("#vault-config-save").on("click", function() {
+        if (!applyKeepAmount($("#vault-keep-amount")[0])) return;
         saveVaultConfig();
         $(this).text("Saved!").css("background", "#8bc34a").css("color", "#111");
         setTimeout(() => {
@@ -5572,7 +5607,7 @@ P&L: ${formatMoney(trade.pnl)}`)) {
         const rsiDisplay = stock.analysis ? `<span class="vault-rsi ${stock.analysis.rsi < 30 ? "oversold" : stock.analysis.rsi > 70 ? "overbought" : ""}">RSI:${stock.analysis.rsi.toFixed(0)}</span>` : "";
         const lockedClass = stock.isLocked ? "vault-row-locked" : "";
         const stockPL = plData.perStock[stock.symbol];
-        let plDisplay = "";
+        let plDisplay = stockPL?.hasIncompleteData ? `<span class="vault-stock-pl">P&amp;L unknown</span>` : "";
         if (stockPL && stockPL.totalCost > 0) {
           const plColor = stockPL.unrealizedPL >= 0 ? "#8bc34a" : "#ef5350";
           const plSign = stockPL.unrealizedPL >= 0 ? "+" : "";
@@ -5728,9 +5763,9 @@ P&L: ${formatMoney(trade.pnl)}`)) {
                         <span class="vault-pl-label">Current Value</span>
                         <span class="vault-pl-value">${formatMoneyWhole(plData.totalCurrentValue)}</span>
                     </div>
-                    <div class="vault-pl-item ${plData.unrealizedPL >= 0 ? "pl-positive" : "pl-negative"}">
-                        <span class="vault-pl-label" ${plData.hasIncompleteData ? 'title="Cost basis may be incomplete when older buys are outside Torn log history"' : ""}>Unrealized P&L</span>
-                        <span class="vault-pl-value">${plData.totalCostBasis > 0 ? (plData.unrealizedPL >= 0 ? "+" : "") + formatMoneyWhole(plData.unrealizedPL) + " (" + (plData.unrealizedPLPercent >= 0 ? "+" : "") + plData.unrealizedPLPercent.toFixed(2) + "%)" : "N/A"}</span>
+                    <div class="vault-pl-item ${plData.hasIncompleteData ? "" : plData.unrealizedPL >= 0 ? "pl-positive" : "pl-negative"}">
+                        <span class="vault-pl-label" ${plData.hasIncompleteData ? 'title="Purchase history is missing, ambiguous or inconsistent with current holdings"' : ""}>Unrealized P&L</span>
+                        <span class="vault-pl-value">${plData.totalCostBasis > 0 ? (plData.unrealizedPL >= 0 ? "+" : "") + formatMoneyWhole(plData.unrealizedPL) + " (" + (plData.unrealizedPLPercent >= 0 ? "+" : "") + plData.unrealizedPLPercent.toFixed(2) + "%)" : "Unknown"}</span>
                     </div>
                     <div class="vault-pl-item ${plData.realizedPL >= 0 ? "pl-positive" : "pl-negative"}">
                         <span class="vault-pl-label">Realized P&L \u2713</span>
@@ -6022,8 +6057,7 @@ P&L: ${formatMoney(trade.pnl)}`)) {
       });
       bindSwingPositionActions();
       $("#vault-spread-keep").on("change", function() {
-        vaultConfig.keepAmount = parseTornNumber($(this).val()) || 0;
-        saveVaultConfig();
+        if (applyKeepAmount(this)) saveVaultConfig();
       });
       $("#alfa-lock-toggle").on("change", function() {
         localStorage.setItem("alfa_vault_lock", $(this).is(":checked"));
@@ -6237,32 +6271,40 @@ P&L: ${formatMoney(trade.pnl)}`)) {
           $("#alfa-modal-overlay").remove();
         }
       });
+      function checkBlockTarget(buy = false) {
+        checkTradePreview(sym, blockStatus.price, buy ? blockStatus.sharesNeeded : 0);
+        if (getOwnedSharesFromDom(sym) !== blockStatus.sharesOwned || getOwnedShares(sym) !== blockStatus.sharesOwned)
+          throw new Error("Block holdings changed. Close and recalculate.");
+      }
       $("#quick-block-buy").on("click", async function() {
-        const sym2 = $(this).data("sym");
-        const shares = parseInt($(this).data("shares"));
         const $btn = $(this);
+        if ($btn.prop("disabled")) return;
+        let confirmed = false;
         $btn.prop("disabled", true).text("Buying...");
         $("#quick-block-rebalance").prop("disabled", true);
         try {
-          await postTradeAsync(sym2, shares, "buyShares");
+          checkBlockTarget(true);
+          await postTradeAsync(sym, blockStatus.sharesNeeded, "buyShares");
+          confirmed = true;
           $btn.text("Success!").css("background", "#8bc34a").css("color", "#111");
           setTimeout(() => {
             $("#alfa-modal-overlay").remove();
             updateVaultDisplay();
           }, 1e3);
         } catch (e) {
+          if (confirmed) return reportConfirmedTradeError(e);
           if (e.uncertain) {
             $btn.prop("disabled", true).text("Check Torn history");
             return;
           }
           $btn.text("Error!").css("color", "#ef5350");
-          console.error("Quick block buy error:", e);
+          alert(e.message || "Block order failed.");
         }
       });
       $("#quick-block-rebalance").on("click", function() {
-        const targetSym = $(this).data("sym");
-        const sharesNeeded = parseInt($(this).data("shares"));
-        const totalCost = parseFloat($(this).data("cost"));
+        const targetSym = sym;
+        const sharesNeeded = blockStatus.sharesNeeded;
+        const totalCost = blockStatus.costToComplete;
         $("#alfa-modal-overlay").remove();
         const currentCash2 = getMoneyFast();
         let amountNeeded = totalCost - currentCash2;
@@ -6287,13 +6329,15 @@ P&L: ${formatMoney(trade.pnl)}`)) {
             sellOrders.push({
               symbol: stock.symbol,
               shares: actualSell,
+              price: stock.price,
               value: grossValue
             });
             remainingToSell -= grossValue;
           }
         }
-        if (sellOrders.length === 0) {
-          alert("No loose shares available to sell for rebalancing.");
+        const expectedCash = currentCash2 + sellOrders.reduce((sum, order) => sum + stockNetFromGross(order.value), 0);
+        if (!Number.isFinite(expectedCash) || expectedCash < totalCost || !sellOrders.length) {
+          alert("Insufficient loose shares to fund this block after fees.");
           return;
         }
         const tradeStates = {
@@ -6401,20 +6445,32 @@ P&L: ${formatMoney(trade.pnl)}`)) {
           $("#alfa-modal-overlay").remove();
         });
         $("#qb-rebal-cycle-btn").on("click", async function() {
-          if (currentTradeIndex >= tradeQueue.length) return;
+          if ($(this).prop("disabled") || currentTradeIndex >= tradeQueue.length) return;
           const trade = tradeQueue[currentTradeIndex];
           const $btn = $(this);
           $btn.prop("disabled", true).text("Executing...");
           updateRowState(trade.index, trade.type, "executing");
+          let confirmed = false;
           try {
+            checkBlockTarget(trade.type === "buy");
+            if (trade.type === "sell") {
+              const cash = getMoneyFast();
+              if (!Number.isFinite(cash) || cash >= totalCost || (currentTradeIndex === 0 && cash !== currentCash2))
+                throw new Error("Cash changed. Close and recalculate before selling.");
+              for (const order of sellOrders.slice(currentTradeIndex)) {
+                checkTradePreview(order.symbol, order.price);
+                checkWithdrawalOrder(order, false);
+              }
+            }
             await postTradeAsync(
               trade.symbol,
               trade.shares,
               trade.type === "sell" ? "sellShares" : "buyShares"
             );
+            confirmed = true;
+            currentTradeIndex++;
             updateRowState(trade.index, trade.type, "completed");
             updateVaultDisplay();
-            currentTradeIndex++;
             if (currentTradeIndex >= tradeQueue.length) {
               $btn.prop("disabled", true).text("Completed!").css("background", "#8bc34a").css("color", "#111");
               setTimeout(() => {
@@ -6425,13 +6481,18 @@ P&L: ${formatMoney(trade.pnl)}`)) {
               $btn.prop("disabled", false).text(`${nextTrade.type === "sell" ? "Selling" : "Buying"} ${nextTrade.symbol} (${currentTradeIndex + 1}/${tradeQueue.length})`);
             }
           } catch (e) {
+            if (confirmed) {
+              $btn.prop("disabled", true).text("Confirmed - check history");
+              reportConfirmedTradeError(e);
+              return;
+            }
             console.error(`Trade failed for ${trade.symbol}:`, e);
             updateRowState(trade.index, trade.type, "failed");
             $("#qb-rebal-progress").text(e.message || "Order failed.");
-          if (e.uncertain) {
-            $btn.prop("disabled", true).text("Unconfirmed · check Torn history");
-            return;
-          }
+            if (e.uncertain) {
+              $btn.prop("disabled", true).text("Unconfirmed - check Torn history");
+              return;
+            }
             $btn.prop("disabled", false).text(`${trade.type === "sell" ? "Selling" : "Buying"} ${trade.symbol} (${currentTradeIndex + 1}/${tradeQueue.length}) - Retry`);
           }
         });
@@ -6530,8 +6591,12 @@ P&L: ${formatMoney(trade.pnl)}`)) {
         setTimeout(() => status.html(""), 3e3);
         return;
       }
-      const keepText = String($("#vault-spread-keep").val() ?? "").trim();
-      const keepAmount = Math.max(0, keepText ? parseTornNumber(keepText) || 0 : vaultConfig.keepAmount || 0);
+      if (!applyKeepAmount($("#vault-spread-keep")[0])) return;
+      const keepAmount = vaultConfig.keepAmount;
+      if (!Number.isFinite(keepAmount) || keepAmount < 0 || !Number.isFinite(money)) {
+        status.text("Check your wallet and Keep amount before spreading.");
+        return;
+      }
       let availableCash = money - keepAmount;
       if (availableCash <= 0) {
         status.html('<span style="color:#ef5350;">Not enough cash after keeping amount!</span>');
@@ -6571,7 +6636,8 @@ P&L: ${formatMoney(trade.pnl)}`)) {
     }
     function freshSpreadAnalysis(analysis) {
       const age = Date.now() - analysis?.timestamp;
-      return age >= 0 && age < CACHE_TTL.analysis && analysis.price > 0 &&
+      return age >= 0 && age < CACHE_TTL.analysis && analysis.candleCount === dailyWindow &&
+        recentDailyCandle(analysis.candleTime) && Number.isFinite(analysis.price) && analysis.price > 0 &&
         Number.isFinite(analysis.rsi) && Number.isFinite(analysis.dipFrom7d) && !!analysis.signal;
     }
     const smartBuySignals = new Set(["buy", "strong_buy", "watch", "good", "hold", "neutral"]);
@@ -6702,10 +6768,38 @@ P&L: ${formatMoney(trade.pnl)}`)) {
         symbol: row.symbol, shares: row.shares, price: row.cents / 100, cost: row.shares * row.cents / 100
       }));
     }
+    function allocateWeightedShares(totalCash, weights) {
+      const budget = Math.round(totalCash * 100);
+      const orders = [];
+      for (const [symbol, weight] of Object.entries(weights)) {
+        const cents = Math.round(getPrice(symbol) * 100);
+        if (!(cents > 0 && cents <= budget && Number.isFinite(weight) && weight > 0)) continue;
+        orders.push({symbol, weight, cents});
+      }
+      const totalWeight = orders.reduce((sum, order) => sum + order.weight, 0);
+      let remaining = budget;
+      for (const order of orders) {
+        order.shares = Math.floor(budget * order.weight / totalWeight / order.cents);
+        remaining -= order.shares * order.cents;
+      }
+      // Include zero-share targets. Batch full rounds so a cheap stock can't require millions of passes.
+      const priority = [...orders].sort((a, b) => b.weight - a.weight);
+      while (remaining > 0) {
+        const affordable = priority.filter(order => order.cents <= remaining);
+        if (!affordable.length) break;
+        const roundCost = affordable.reduce((sum, order) => sum + order.cents, 0);
+        const rounds = Math.max(1, Math.floor(remaining / roundCost));
+        for (const order of affordable) {
+          if (order.cents > remaining) continue;
+          order.shares += rounds;
+          remaining -= rounds * order.cents;
+        }
+      }
+      return orders.filter(order => order.shares > 0).map(({symbol, shares, weight, cents}) =>
+        ({symbol, shares, weight, price: cents / 100, cost: shares * cents / 100}));
+    }
     async function swingStrategyAllocation(totalCash, stocks2) {
-      const allocations = [];
-      let weights = {};
-      let totalWeight = 0;
+      const weights = {};
       for (const sym of stocks2) {
         let analysis = vaultAnalysisCache[sym];
         if (!analysis) {
@@ -6717,29 +6811,11 @@ P&L: ${formatMoney(trade.pnl)}`)) {
           weight = Math.max(0.5, 1 + opportunity.score / 100);
         }
         weights[sym] = weight;
-        totalWeight += weight;
       }
-      for (const sym of stocks2) {
-        const price = getPrice(sym);
-        if (price <= 0 || totalWeight <= 0) continue;
-        const allocation = weights[sym] / totalWeight * totalCash;
-        const shares = Math.floor(allocation / price);
-        if (shares > 0) {
-          allocations.push({
-            symbol: sym,
-            shares,
-            cost: shares * price,
-            price,
-            weight: weights[sym]
-          });
-        }
-      }
-      return redistributeRemainder(allocations, totalCash, weights, totalWeight);
+      return allocateWeightedShares(totalCash, weights);
     }
     async function equalSplitAllocation(totalCash, stocks2) {
-      const allocations = [];
-      let weights = {};
-      let totalWeight = 0;
+      const weights = {};
       for (const sym of stocks2) {
         let weight = 1;
         let analysis = vaultAnalysisCache[sym];
@@ -6755,52 +6831,11 @@ P&L: ${formatMoney(trade.pnl)}`)) {
           weight = weight * volFactor + (1 - volFactor);
         }
         weights[sym] = weight;
-        totalWeight += weight;
       }
-      for (const sym of stocks2) {
-        const price = getPrice(sym);
-        if (price <= 0 || totalWeight <= 0) continue;
-        const allocation = weights[sym] / totalWeight * totalCash;
-        const shares = Math.floor(allocation / price);
-        if (shares > 0) {
-          allocations.push({
-            symbol: sym,
-            shares,
-            cost: shares * price,
-            price,
-            weight: weights[sym]
-          });
-        }
-      }
-      return redistributeRemainder(allocations, totalCash, weights, totalWeight);
-    }
-    function redistributeRemainder(allocations, totalCash, weights, totalWeight) {
-      if (allocations.length === 0) return allocations;
-      let totalSpent = allocations.reduce((sum, a) => sum + a.cost, 0);
-      let remainder = totalCash - totalSpent;
-      const sorted = [...allocations].sort((a, b) => (b.weight || 1) - (a.weight || 1));
-      let iterations = 0;
-      const maxIterations = allocations.length * 3;
-      while (remainder > 0 && iterations < maxIterations) {
-        let addedAny = false;
-        for (const alloc of sorted) {
-          if (alloc.price <= remainder) {
-            alloc.shares += 1;
-            alloc.cost = alloc.shares * alloc.price;
-            remainder -= alloc.price;
-            addedAny = true;
-            if (remainder <= 0) break;
-          }
-        }
-        if (!addedAny) break;
-        iterations++;
-      }
-      return allocations;
+      return allocateWeightedShares(totalCash, weights);
     }
     async function dipWeightedAllocation(totalCash, stocks2) {
-      const allocations = [];
-      let weights = {};
-      let totalWeight = 0;
+      const weights = {};
       for (const sym of stocks2) {
         let analysis = vaultAnalysisCache[sym];
         if (!analysis) {
@@ -6825,29 +6860,11 @@ P&L: ${formatMoney(trade.pnl)}`)) {
           else if (signal === "good") weight *= 1.15;
         }
         weights[sym] = weight;
-        totalWeight += weight;
       }
-      for (const sym of stocks2) {
-        const price = getPrice(sym);
-        if (price <= 0 || totalWeight <= 0) continue;
-        const allocation = weights[sym] / totalWeight * totalCash;
-        const shares = Math.floor(allocation / price);
-        if (shares > 0) {
-          allocations.push({
-            symbol: sym,
-            shares,
-            cost: shares * price,
-            price,
-            weight: weights[sym]
-          });
-        }
-      }
-      return redistributeRemainder(allocations, totalCash, weights, totalWeight);
+      return allocateWeightedShares(totalCash, weights);
     }
     async function rsiWeightedAllocation(totalCash, stocks2) {
-      const allocations = [];
-      let weights = {};
-      let totalWeight = 0;
+      const weights = {};
       for (const sym of stocks2) {
         let analysis = vaultAnalysisCache[sym];
         if (!analysis) {
@@ -6875,29 +6892,11 @@ P&L: ${formatMoney(trade.pnl)}`)) {
           else if (signal === "good") weight *= 1.15;
         }
         weights[sym] = weight;
-        totalWeight += weight;
       }
-      for (const sym of stocks2) {
-        const price = getPrice(sym);
-        if (price <= 0 || totalWeight <= 0) continue;
-        const allocation = weights[sym] / totalWeight * totalCash;
-        const shares = Math.floor(allocation / price);
-        if (shares > 0) {
-          allocations.push({
-            symbol: sym,
-            shares,
-            cost: shares * price,
-            price,
-            weight: weights[sym]
-          });
-        }
-      }
-      return redistributeRemainder(allocations, totalCash, weights, totalWeight);
+      return allocateWeightedShares(totalCash, weights);
     }
     async function roiPriorityAllocation(totalCash, stocks2) {
-      const allocations = [];
-      let weights = {};
-      let totalWeight = 0;
+      const weights = {};
       for (const sym of stocks2) {
         const price = getPrice(sym);
         const dailyYield = getDailyYield(sym);
@@ -6921,24 +6920,8 @@ P&L: ${formatMoney(trade.pnl)}`)) {
           }
         }
         weights[sym] = weight;
-        totalWeight += weight;
       }
-      for (const sym of stocks2) {
-        const price = getPrice(sym);
-        if (price <= 0 || totalWeight <= 0) continue;
-        const allocation = weights[sym] / totalWeight * totalCash;
-        const shares = Math.floor(allocation / price);
-        if (shares > 0) {
-          allocations.push({
-            symbol: sym,
-            shares,
-            cost: shares * price,
-            price,
-            weight: weights[sym]
-          });
-        }
-      }
-      return redistributeRemainder(allocations, totalCash, weights, totalWeight);
+      return allocateWeightedShares(totalCash, weights);
     }
     function adjustForBenefitTiers(allocations, budget) {
       let spareCents = Math.round(budget * 100) - allocations.reduce((sum, order) => sum + Math.round(order.cost * 100), 0);
@@ -7075,10 +7058,10 @@ P&L: ${formatMoney(trade.pnl)}`)) {
                 cost > allocations[trade.index].cost + 1e-7)
               throw new Error("Price or cash changed. Recalculate to preserve your cash reserve.");
             await postTradeAsync(trade.symbol, trade.shares, "buyShares");
+            currentTradeIndex++;
             remainingBudget -= cost;
-          updateRowState(trade.index, "completed");
-          updateVaultDisplay();
-          currentTradeIndex++;
+            updateRowState(trade.index, "completed");
+            updateVaultDisplay();
           if (currentTradeIndex >= tradeQueue.length) {
             $btn.prop("disabled", true).text("Completed!").css("background", "#8bc34a").css("color", "#111");
           } else {
@@ -7086,6 +7069,10 @@ P&L: ${formatMoney(trade.pnl)}`)) {
             $btn.prop("disabled", false).text(`Buying ${nextTrade.symbol} (${currentTradeIndex + 1}/${tradeQueue.length})`);
           }
         } catch (e) {
+          if (tradeQueue[currentTradeIndex] !== trade) {
+            $btn.prop("disabled", true).text("Order accepted. Refresh to update the display.");
+            return;
+          }
           console.error(`Buy failed for ${trade.symbol}:`, e);
           updateRowState(trade.index, "failed");
           $("#spread-progress").text(e.message || "Buy failed.");
@@ -7134,12 +7121,7 @@ P&L: ${formatMoney(trade.pnl)}`)) {
         status.html('<span style="color:#ef5350;">All stocks are locked!</span>');
         return;
       }
-      const totalVaultValue = breakdown.filter((s) => eligibleStocks.includes(s.symbol)).reduce((sum, s) => sum + s.owned * s.price, 0);
-      if (totalVaultValue <= 0) {
-        status.html('<span style="color:#ef5350;">No vault holdings to rebalance!</span>');
-        return;
-      }
-      const rebalancePlan = await calculateSmartRebalancePlan(breakdown, eligibleStocks, totalVaultValue);
+      const rebalancePlan = await calculateSmartRebalancePlan(breakdown, eligibleStocks);
       if (rebalancePlan.reason) {
         status.text(rebalancePlan.reason);
         return;
@@ -7154,7 +7136,7 @@ P&L: ${formatMoney(trade.pnl)}`)) {
     function plannerSignal(analysis, strategy) {
       return strategy === "swing_strategy" ? analyzeSwingOpportunity(analysis)?.signal || "neutral" : analysis?.signal || "hold";
     }
-    async function calculateSmartRebalancePlan(currentBreakdown, eligibleStocks, totalVaultValue) {
+    async function calculateSmartRebalancePlan(currentBreakdown, eligibleStocks) {
       const sells = [];
       const buys = [];
       const strategy = vaultConfig.depositStrategy;
@@ -7167,7 +7149,9 @@ P&L: ${formatMoney(trade.pnl)}`)) {
           currentMap[stock.symbol] = stock;
         }
       }
-      const idealAllocations = await calculateIdealRebalanceAllocations(totalVaultValue, eligibleStocks, smartMode);
+      if (!Object.values(currentMap).some(stock => stock.looseShares > 0))
+        return {sells: [], buys: [], reason: "No unprotected shares to rebalance."};
+      const idealAllocations = await calculateIdealRebalanceAllocations(currentMap, eligibleStocks, smartMode);
       if (!idealAllocations.length)
         return {sells: [], buys: [], reason: "Rebalance paused. No eligible purchases with current signals and prices."};
       const idealMap = {};
@@ -7180,11 +7164,12 @@ P&L: ${formatMoney(trade.pnl)}`)) {
         const current = currentMap[sym];
         const ideal = idealMap[sym];
         if (!ideal) continue;
-        const currentValue = current ? current.owned * current.price : 0;
+        const movableShares = current?.looseShares || 0;
+        const currentValue = movableShares * ideal.price;
         const currentShares = current ? current.owned : 0;
-        const idealValue = ideal ? ideal.cost : 0;
-        const idealShares = ideal ? ideal.shares : 0;
-        const price = current ? current.price : ideal ? ideal.price : getPrice(sym);
+        const idealValue = ideal.cost;
+        const idealShares = currentShares - movableShares + ideal.shares;
+        const price = ideal.price;
         if (price <= 0) continue;
         const valueDiff = idealValue - currentValue;
         const analysis = vaultAnalysisCache[sym];
@@ -7192,8 +7177,7 @@ P&L: ${formatMoney(trade.pnl)}`)) {
         const threshold = Math.max(Math.max(currentValue, idealValue) * 0.02, 5e3);
         if (Math.abs(valueDiff) < threshold) continue;
         if (valueDiff < 0) {
-          const excessValue = Math.abs(valueDiff);
-          const sharesToSell = Math.min(Math.floor(excessValue / price), current?.looseShares || 0);
+          const sharesToSell = movableShares - ideal.shares;
           if (sharesToSell > 0) {
             const sellValue = sharesToSell * price;
             let reason = "Over target allocation";
@@ -7214,8 +7198,7 @@ P&L: ${formatMoney(trade.pnl)}`)) {
             totalSellValue += sellValue;
           }
         } else if (valueDiff > 0) {
-          const shortfallValue = valueDiff;
-          const sharesToBuy = Math.floor(shortfallValue / price);
+          const sharesToBuy = ideal.shares - movableShares;
           if (sharesToBuy > 0) {
             buys.push({
               symbol: sym,
@@ -7282,23 +7265,26 @@ P&L: ${formatMoney(trade.pnl)}`)) {
         netCashFlow: netSellValue - totalBuyValue
       };
     }
-    async function calculateIdealRebalanceAllocations(totalValue, stocks2, smartMode) {
+    async function calculateIdealRebalanceAllocations(currentMap, stocks2, smartMode) {
+      let totalValue = 0;
+      const prices = {};
       const strategy = vaultConfig.depositStrategy;
       const overvaluedSignals = ["sell", "strong_sell", "take_profit"];
       let allocations = [];
       let weights = {};
       let totalWeight = 0;
       for (const sym of stocks2) {
-        const priceNow = getPrice(sym);
+        const priceNow = currentMap[sym]?.price ?? getPrice(sym);
+        prices[sym] = priceNow;
         if (!Number.isFinite(priceNow) || priceNow <= 0) return [];
         const analysis = smartMode ? await loadSmartAnalysis(sym) : vaultAnalysisCache[sym] || await analyzeStockForVault(sym);
         const signal = smartMode ? smartSignal(analysis, strategy) : plannerSignal(analysis, strategy);
         const opportunity = analysis ? analyzeSwingOpportunity(analysis) : null;
         if (smartMode && !smartBuySignals.has(signal) && !overvaluedSignals.includes(signal)) {
           // Leave unverified holdings untouched and out of the target budget.
-          totalValue -= getOwnedShares(sym) * priceNow;
           continue;
         }
+        totalValue += (currentMap[sym]?.looseShares || 0) * priceNow;
         if (smartMode && overvaluedSignals.includes(signal)) {
           weights[sym] = 0;
           continue;
@@ -7340,7 +7326,7 @@ P&L: ${formatMoney(trade.pnl)}`)) {
             }
             break;
           case "roi_priority":
-            const price = getPrice(sym);
+            const price = prices[sym];
             const dailyYield = getDailyYield(sym);
             const stockData = STOCK_DATA[sym];
             if (stockData && price > 0) {
@@ -7376,11 +7362,10 @@ P&L: ${formatMoney(trade.pnl)}`)) {
         totalWeight += weight;
       }
       for (const sym of stocks2) {
-        const price = getPrice(sym);
+        const price = prices[sym];
         if (!Object.hasOwn(weights, sym) || totalValue <= 0 || price <= 0 || totalWeight <= 0) continue;
         const weight = weights[sym] || 0;
-        const allocation = weight / totalWeight * totalValue;
-        const shares = Math.floor(allocation / price);
+        const shares = Math.floor(Math.round(totalValue * 100) * weight / totalWeight / Math.round(price * 100));
         allocations.push({
           symbol: sym,
           shares,
@@ -7407,7 +7392,40 @@ P&L: ${formatMoney(trade.pnl)}`)) {
       const fees = plan.sells.reduce((sum, sell) => sum + sell.value * STOCK_SELL_FEE_RATE, 0);
       return "Estimated sale fees: " + formatSalePnl(fees) + " · Largest share of vault stock value: " + before + " → " + largest();
     }
+    function rebalanceBudget() {
+      const initial = $("#user-money").length ? getMoneyFast() : NaN;
+      let credited = 0, ceiling = 0, spent = 0, observed = 0;
+      const cents = value => Math.floor(value * 100 + 1e-7);
+      return {
+        recordSale(order, receipt) {
+          const cap = cents(stockNetFromGross(order.value));
+          const net = Number(receipt?.net_proceeds);
+          if (Number.isFinite(net) && net > 0) {
+            const received = Math.min(cap, cents(net));
+            credited += received;
+            ceiling += received;
+          } else ceiling += cap;
+        },
+        available() {
+          // Some receipts omit proceeds. Only count a visible wallet increase, capped by the sales.
+          const wallet = getMoneyFast();
+          if (!spent && Number.isFinite(initial) && initial >= 0 && Number.isFinite(wallet))
+            observed = Math.max(0, cents(wallet - initial));
+          return Math.min(ceiling, Math.max(credited, observed)) - spent;
+        },
+        spend(cost) { spent += cost; }
+      };
+    }
+    function rebalanceBuyCost(order) {
+      verifySmartBuy(order.symbol);
+      const price = getPrice(order.symbol);
+      const cost = Math.round(price * 100) * order.shares;
+      if (!Number.isSafeInteger(cost) || cost <= 0 || price > order.price)
+        throw new Error("Buy quote changed. Recalculate the rebalance.");
+      return cost;
+    }
     function showRebalanceModal(plan, currentBreakdown, idealAllocations) {
+      const budget = rebalanceBudget();
       const signalColors = {
         "buy": "#66bb6a",
         "good": "#81c784",
@@ -7574,15 +7592,28 @@ P&L: ${formatMoney(trade.pnl)}`)) {
           $btn.prop("disabled", true).text("Executing...");
           updateRowState(trade.index, trade.type, "executing");
           try {
-            if (trade.type === "buy") verifySmartBuy(trade.symbol);
-            await postTradeAsync(
-              trade.symbol,
-              trade.shares,
-              trade.type === "sell" ? "sellShares" : "buyShares"
-            );
+            const buying = trade.type === "buy";
+            const order = buying ? plan.buys[trade.index] : plan.sells[trade.index];
+            let cost = 0;
+            if (buying) {
+              if (budget.available() < Math.round(order.value * 100) && localStorage.getItem("alfa_vault_apikey"))
+                await syncWallet(true);
+              if (!this.isConnected) return;
+              cost = rebalanceBuyCost(order);
+              if (cost > budget.available())
+                throw new Error("Verified sale proceeds are insufficient. Wait for the wallet to update or recalculate.");
+            } else {
+              // Avoid selling to fund purchases that are no longer eligible.
+              plan.buys.forEach(rebalanceBuyCost);
+              if (!(getPrice(order.symbol) >= order.price))
+                throw new Error("Sell quote changed. Recalculate the rebalance.");
+            }
+            const receipt = await postTradeAsync(trade.symbol, trade.shares, buying ? "buyShares" : "sellShares");
+            currentTradeIndex++;
+            if (buying) budget.spend(cost);
+            else budget.recordSale(order, receipt);
             updateRowState(trade.index, trade.type, "completed");
             updateVaultDisplay();
-            currentTradeIndex++;
             if (currentTradeIndex >= tradeQueue.length) {
               $btn.prop("disabled", true).text("Completed!").css("background", "#8bc34a").css("color", "#111");
             } else {
@@ -7590,6 +7621,10 @@ P&L: ${formatMoney(trade.pnl)}`)) {
               $btn.prop("disabled", false).text(`${nextTrade.type === "sell" ? "Selling" : "Buying"} ${nextTrade.symbol} (${currentTradeIndex + 1}/${tradeQueue.length})`);
             }
           } catch (e) {
+            if (tradeQueue[currentTradeIndex] !== trade) {
+              $btn.prop("disabled", true).text("Order accepted. Refresh to update the display.");
+              return;
+            }
             console.error(`Trade failed for ${trade.symbol}:`, e);
             updateRowState(trade.index, trade.type, "failed");
             $("#rebal-progress").text(e.message || "Order failed.");
@@ -7603,30 +7638,37 @@ P&L: ${formatMoney(trade.pnl)}`)) {
       }
     }
     let withdrawalHoldings = {};
-    function currentHoldingBasis(stock, owned) {
-      if (!Number.isSafeInteger(owned) || owned <= 0 || Number(stock?.total_shares) !== owned) return null;
-      const lots = Object.values(stock.transactions || {}).map(tx => ({
+    function currentHoldingLots(stock) {
+      return Object.values(stock?.transactions || {}).map(tx => ({
         shares: Number(tx?.shares), pricePerShare: Number(tx?.bought_price), timestamp: Number(tx?.time_bought)
       })).sort((a, b) => a.timestamp - b.timestamp);
-      if (!lots.length || lots.some((lot, i) => !Number.isSafeInteger(lot.shares) || lot.shares <= 0 ||
-          !Number.isFinite(lot.pricePerShare) || lot.pricePerShare <= 0 ||
-          !Number.isSafeInteger(lot.timestamp) || lot.timestamp <= 0 ||
-          (i > 0 && lot.timestamp === lots[i-1].timestamp && lot.pricePerShare !== lots[i-1].pricePerShare)) ||
-          lots.reduce((sum, lot) => sum + lot.shares, 0) !== owned) return null;
-      return {totalShares: owned, lots};
+    }
+    function ambiguousLots(lots) {
+      return lots.some((lot, i) => lot?.ambiguous || (i > 0 && lot?.timestamp === lots[i-1]?.timestamp &&
+        lot?.pricePerShare !== lots[i-1]?.pricePerShare));
+    }
+    function validHoldingBasis(basis, owned) {
+      const lots = basis?.lots;
+      return Number.isSafeInteger(owned) && owned > 0 && basis?.totalShares === owned &&
+        Array.isArray(lots) && lots.length > 0 && lots.every((lot, i) =>
+          Number.isSafeInteger(lot?.shares) && lot.shares > 0 &&
+          Number.isFinite(lot.pricePerShare) && lot.pricePerShare > 0 &&
+          Number.isSafeInteger(lot.timestamp) && lot.timestamp > 0 &&
+          (!i || lot.timestamp >= lots[i-1].timestamp)) && !ambiguousLots(lots) &&
+        lots.reduce((sum, lot) => sum + lot.shares, 0) === owned;
+    }
+    function currentHoldingBasis(stock, owned, lots = currentHoldingLots(stock)) {
+      const basis = {totalShares: Number(stock?.total_shares), lots};
+      return validHoldingBasis(basis, owned) ? basis : null;
     }
     function withdrawalBasis(symbol, owned) {
-      if (!Object.hasOwn(withdrawalHoldings, symbol)) return portfolioData.costBasis?.[symbol];
-      const live = withdrawalHoldings[symbol];
-      return live?.totalShares === owned ? live : null;
+      const basis = Object.hasOwn(withdrawalHoldings, symbol) ? withdrawalHoldings[symbol] : portfolioData.costBasis?.[symbol];
+      return validHoldingBasis(basis, owned) ? basis : null;
     }
     function fifoWithdrawal(symbol, owned, price, shares) {
       const basis = withdrawalBasis(symbol, owned);
       const lots = basis?.lots;
-      if (!lots?.length || basis.totalShares !== owned || !Number.isFinite(price) || price <= 0 ||
-          lots.some(lot => !Number.isSafeInteger(lot.shares) || lot.shares <= 0 ||
-            !Number.isFinite(lot.pricePerShare) || lot.pricePerShare <= 0) ||
-          lots.reduce((n, lot) => n + lot.shares, 0) !== owned || shares > owned) {
+      if (!lots || !Number.isFinite(price) || price <= 0 || !Number.isSafeInteger(shares) || shares < 0 || shares > owned) {
         return {eligible: 0, pnl: null};
       }
       let left = shares, cost = 0, eligible = 0;
@@ -7852,7 +7894,12 @@ P&L: ${formatMoney(trade.pnl)}`)) {
           mismatches.push(symbol + " holdings changed. Refresh the Stocks page.");
           continue;
         }
-        const basis = currentHoldingBasis(holding, owned);
+        const lots = currentHoldingLots(holding);
+        if (ambiguousLots(lots)) {
+          mismatches.push(symbol + " has purchases at different prices in the same second. FIFO order unknown.");
+          continue;
+        }
+        const basis = currentHoldingBasis(holding, owned, lots);
         if (basis) withdrawalHoldings[symbol] = basis;
         else logCandidates.push(symbol);
       }
@@ -8025,7 +8072,7 @@ P&L: ${formatMoney(trade.pnl)}`)) {
           const availableToSell = stock.owned - alreadySelling;
           if (availableToSell <= 0) continue;
           const maxSellValue = Math.min(availableToSell * stock.price, remaining);
-          const sharesToSell = Math.ceil(maxSellValue / stock.price);
+          const sharesToSell = Math.min(availableToSell, Math.ceil(maxSellValue / stock.price));
           const sellValue = sharesToSell * stock.price;
           if (sharesToSell > 0) {
             if (alreadyPlanned) {
@@ -8244,7 +8291,7 @@ P&L: ${formatMoney(trade.pnl)}`)) {
         if (maxShares <= 0) continue;
         const maxValue = maxShares * stock.price;
         const targetValue = Math.min(maxValue, remaining);
-        const sharesToSell = Math.ceil(targetValue / stock.price);
+        const sharesToSell = Math.min(maxShares, Math.ceil(targetValue / stock.price));
         if (sharesToSell > 0) {
           const item = {
             symbol: stock.symbol,
@@ -8275,7 +8322,7 @@ P&L: ${formatMoney(trade.pnl)}`)) {
         if (maxShares <= 0) continue;
         const maxValue = maxShares * stock.price;
         const targetValue = Math.min(maxValue, remaining);
-        const sharesToSell = Math.ceil(targetValue / stock.price);
+        const sharesToSell = Math.min(maxShares, Math.ceil(targetValue / stock.price));
         if (sharesToSell > 0) {
           const item = {
             symbol: stock.symbol,
@@ -8444,7 +8491,10 @@ P&L: ${formatMoney(trade.pnl)}`)) {
             if (protectedMode) {
               const stocks = await readWithdrawalStocks();
               const owned = getOwnedSharesFromDom(trade.symbol);
-              const basis = currentHoldingBasis(stocks?.[SYMBOL_TO_ID[trade.symbol]], owned);
+              const holding = stocks?.[SYMBOL_TO_ID[trade.symbol]];
+              const lots = currentHoldingLots(holding);
+              if (ambiguousLots(lots)) throw new Error("FIFO order unknown for same-second purchases. Recalculate.");
+              const basis = currentHoldingBasis(holding, owned, lots);
               if (stocks && Number(stocks[SYMBOL_TO_ID[trade.symbol]]?.total_shares || 0) !== owned)
                 throw new Error("Torn and the page show different holdings. Refresh and recalculate.");
               if (basis) withdrawalHoldings[trade.symbol] = basis;
@@ -8454,6 +8504,7 @@ P&L: ${formatMoney(trade.pnl)}`)) {
                   throw new Error(notes[0] || "Could not verify remaining purchases. Recalculate.");
               }
             }
+            if (!this.isConnected) return;
             const shortfall = preview.approvedOwned !== undefined;
             checkWithdrawalOrder(trade, protectedMode && !shortfall);
             const price = getPrice(trade.symbol);
@@ -8466,12 +8517,12 @@ P&L: ${formatMoney(trade.pnl)}`)) {
                 throw new Error("Shortfall terms changed. Recalculate the withdrawal.");
             }
             const receipt = await postTradeAsync(trade.symbol, trade.shares, "sellShares");
+            currentTradeIndex++;
             const net = receipt.net_proceeds;
             const confirmed = Number.isFinite(net) && net > 0;
             if (!confirmed) estimatedCash = true;
             updateRowState(trade.index, "completed", confirmed ? net : stockNetFromGross(price * trade.shares));
             updateVaultDisplay();
-            currentTradeIndex++;
             if (currentTradeIndex >= tradeQueue.length) {
               $btn.prop("disabled", true).text("Completed!").css("background", "#8bc34a").css("color", "#111");
             } else {
@@ -8479,6 +8530,10 @@ P&L: ${formatMoney(trade.pnl)}`)) {
               $btn.prop("disabled", false).text(`Sell ${nextTrade.symbol} (${currentTradeIndex + 1}/${tradeQueue.length})`);
             }
           } catch (e) {
+            if (tradeQueue[currentTradeIndex] !== trade) {
+              $btn.prop("disabled", true).text("Order accepted. Refresh to update the display.");
+              return;
+            }
             console.error(`Sell failed for ${trade.symbol}:`, e);
             updateRowState(trade.index, "failed");
             $("#withdraw-progress").text(e.message || "Sale failed.");
@@ -8528,8 +8583,73 @@ P&L: ${formatMoney(trade.pnl)}`)) {
       });
       return unit;
     }
+    function checkTradePreview(symbol, price, buyShares = 0) {
+      if (!Number.isFinite(price) || price <= 0 || getPrice(symbol) !== price)
+        throw new Error(symbol + " price changed or unavailable. Close and review the order again.");
+      if (buyShares > 0) {
+        const cash = getMoneyFast();
+        const cost = Math.round(price * 100) * buyShares;
+        if (!Number.isSafeInteger(cost) || cost <= 0 || !Number.isFinite(cash) || cost > Math.round(cash * 100))
+          throw new Error("Insufficient or unavailable cash. Refresh your wallet and review the order.");
+      }
+    }
+    function reportConfirmedTradeError(error) {
+      console.error("Trade confirmed but local update failed", error);
+      alert("Torn confirmed the order. Do not repeat it. Reload and check your positions and transaction history.");
+    }
+    function bindQuickExecution(sym, price, $execute, $input, $unit, stock, $cancel) {
+      const sale = !!stock;
+      const $overlay = $("#alfa-modal-overlay");
+      let locked = false;
+      $execute.on("click", async function() {
+        if (locked || $execute.prop("disabled")) return;
+        const shares = quickTradeShares($input.val(), $unit.val(), price, stock?.looseShares ?? null);
+        if (shares <= 0) return;
+        locked = true;
+        $execute.prop("disabled", true).text(sale ? "Selling..." : "Buying...");
+        $cancel?.prop("disabled", true);
+        $input.prop("disabled", true);
+        $unit.prop("disabled", true);
+        try {
+          checkTradePreview(sym, price, sale ? 0 : shares);
+          await postTradeAsync(sym, shares, sale ? "sellShares" : "buyShares");
+        } catch (error) {
+          $cancel?.prop("disabled", false);
+          if (error.uncertain) {
+            $execute.text("Check Torn history");
+            return;
+          }
+          locked = false;
+          $input.prop("disabled", false);
+          $unit.prop("disabled", false);
+          $execute.text(sale ? "Sell" : "Buy").prop("disabled", false);
+          alert(error.message || "Order failed.");
+          return;
+        }
+        try {
+          $execute.text("Success!").css("background", "#8bc34a").css("color", "#111");
+          if ($cancel) {
+            setTimeout(() => {
+              $overlay.remove();
+              updateVaultDisplay();
+            }, 1e3);
+          } else {
+            localStorage.setItem("alfa_stocks_expanded", "true");
+            closeVaultTradeView();
+            updateVaultDisplay();
+            setTimeout(async () => {
+              await getLiquidNetworth(false);
+              updateVaultDisplay();
+            }, 600);
+          }
+        } catch (error) {
+          $cancel?.prop("disabled", false);
+          reportConfirmedTradeError(error);
+        }
+      });
+    }
     function openQuickBuyModal(sym) {
-      const price = getPriceForTrade(sym);
+      const price = getPrice(sym);
       if (price <= 0) {
         const status = $("#vault-status");
         status.html('<span style="color:#ef5350;">Price error!</span>');
@@ -8611,35 +8731,7 @@ P&L: ${formatMoney(trade.pnl)}`)) {
           $execute.prop("disabled", false);
         }
       });
-      $execute.on("click", async function() {
-        const input = $input.val().trim();
-        if (!input) return;
-        const sharesToBuy = quickTradeShares(input, $unit.val(), price);
-        if (sharesToBuy <= 0) return;
-        const $btn = $(this);
-        $btn.prop("disabled", true).text("Buying...");
-        $("#quick-buy-cancel").prop("disabled", true);
-        try {
-          await postTradeAsync(sym, sharesToBuy, "buyShares");
-          $btn.text("Success!").css("background", "#8bc34a").css("color", "#111");
-          setTimeout(() => {
-            $("#alfa-modal-overlay").remove();
-            updateVaultDisplay();
-          }, 1e3);
-        } catch (e) {
-          if (e.uncertain) {
-            $btn.prop("disabled", true).text("Check Torn history");
-            $("#quick-buy-cancel").prop("disabled", false);
-            return;
-          }
-          $btn.text("Error!").css("color", "#ef5350");
-          console.error("Quick buy error:", e);
-          setTimeout(() => {
-            $btn.text("Buy").prop("disabled", false);
-            $("#quick-buy-cancel").prop("disabled", false);
-          }, 2e3);
-        }
-      });
+      bindQuickExecution(sym, price, $execute, $input, $unit, null, $("#quick-buy-cancel"));
       $("#quick-buy-cancel").on("click", function() {
         $("#alfa-modal-overlay").remove();
       });
@@ -8667,7 +8759,7 @@ P&L: ${formatMoney(trade.pnl)}`)) {
         }
         return;
       }
-      const price = getPriceForTrade(sym);
+      const price = getPrice(sym);
       const looseValue = stock.looseShares * price;
       let protectionInfo = "";
       if (stock.hasSwingTrade || stock.benefitLockedShares > 0) {
@@ -8756,35 +8848,7 @@ P&L: ${formatMoney(trade.pnl)}`)) {
         $calc.show();
         $execute.prop("disabled", false);
       });
-      $execute.on("click", async function() {
-        const input = $input.val().trim();
-        if (!input) return;
-        const sharesToSell = quickTradeShares(input, $unit.val(), price, stock.looseShares);
-        if (sharesToSell <= 0) return;
-        const $btn = $(this);
-        $btn.prop("disabled", true).text("Selling...");
-        $("#quick-sell-cancel").prop("disabled", true);
-        try {
-          await postTradeAsync(sym, sharesToSell, "sellShares");
-          $btn.text("Success!").css("background", "#8bc34a").css("color", "#111");
-          setTimeout(() => {
-            $("#alfa-modal-overlay").remove();
-            updateVaultDisplay();
-          }, 1e3);
-        } catch (e) {
-          if (e.uncertain) {
-            $btn.prop("disabled", true).text("Check Torn history");
-            $("#quick-sell-cancel").prop("disabled", false);
-            return;
-          }
-          $btn.text("Error!").css("color", "#ef5350");
-          console.error("Quick sell error:", e);
-          setTimeout(() => {
-            $btn.text("Sell").prop("disabled", false);
-            $("#quick-sell-cancel").prop("disabled", false);
-          }, 2e3);
-        }
-      });
+      bindQuickExecution(sym, price, $execute, $input, $unit, stock, $("#quick-sell-cancel"));
       $("#quick-sell-cancel").on("click", function() {
         $("#alfa-modal-overlay").remove();
       });
@@ -8815,7 +8879,7 @@ P&L: ${formatMoney(trade.pnl)}`)) {
       }
     }
     function openVaultBuyView(sym) {
-      const price = getPriceForTrade(sym);
+      const price = getPrice(sym);
       if (price <= 0) {
         $("#vault-status").html('<span style="color:#ef5350;">Price error!</span>');
         return;
@@ -8883,35 +8947,7 @@ P&L: ${formatMoney(trade.pnl)}`)) {
           $execute.prop("disabled", false);
         }
       });
-      $execute.on("click", async function() {
-        const input = $input.val().trim();
-        if (!input) return;
-        const sharesToBuy = quickTradeShares(input, $unit.val(), price);
-        if (sharesToBuy <= 0) return;
-        const $btn = $(this);
-        $btn.prop("disabled", true).text("Buying...");
-        try {
-          await postTradeAsync(sym, sharesToBuy, "buyShares");
-          localStorage.setItem("alfa_stocks_expanded", "true");
-          $btn.text("Success!").css("background", "#8bc34a").css("color", "#111");
-          closeVaultTradeView();
-          updateVaultDisplay();
-          setTimeout(async () => {
-            await getLiquidNetworth(false);
-            updateVaultDisplay();
-          }, 600);
-        } catch (e) {
-          if (e.uncertain) {
-            $btn.prop("disabled", true).text("Check Torn history");
-            return;
-          }
-          $btn.text("Error!").css("color", "#ef5350");
-          console.error("Vault buy error:", e);
-          setTimeout(() => {
-            $btn.text("Buy").prop("disabled", false);
-          }, 2e3);
-        }
-      });
+      bindQuickExecution(sym, price, $execute, $input, $unit, null, null);
       $input.on("keypress", function(e) {
         if (e.which === 13 && !$execute.prop("disabled")) $execute.click();
       });
@@ -8927,7 +8963,7 @@ P&L: ${formatMoney(trade.pnl)}`)) {
         $("#vault-status").html(stock && stock.hasSwingTrade && stock.swingProtectedShares >= stock.owned ? '<span style="color:#ef5350;">All shares protected by swing trade!</span>' : stock && stock.benefitLockedShares >= stock.owned ? '<span style="color:#ef5350;">All shares reserved for a block!</span>' : '<span style="color:#ef5350;">No loose shares to sell!</span>');
         return;
       }
-      const price = getPriceForTrade(sym);
+      const price = getPrice(sym);
       const looseValue = stock.looseShares * price;
       let protectionInfo = "";
       if (stock.hasSwingTrade || stock.benefitLockedShares > 0) {
@@ -8996,35 +9032,7 @@ P&L: ${formatMoney(trade.pnl)}`)) {
         $calc.show();
         $execute.prop("disabled", false);
       });
-      $execute.on("click", async function() {
-        const input = $input.val().trim();
-        if (!input) return;
-        const sharesToSell = quickTradeShares(input, $unit.val(), price, stock.looseShares);
-        if (sharesToSell <= 0) return;
-        const $btn = $(this);
-        $btn.prop("disabled", true).text("Selling...");
-        try {
-          await postTradeAsync(sym, sharesToSell, "sellShares");
-          localStorage.setItem("alfa_stocks_expanded", "true");
-          $btn.text("Success!").css("background", "#8bc34a").css("color", "#111");
-          closeVaultTradeView();
-          updateVaultDisplay();
-          setTimeout(async () => {
-            await getLiquidNetworth(false);
-            updateVaultDisplay();
-          }, 600);
-        } catch (e) {
-          if (e.uncertain) {
-            $btn.prop("disabled", true).text("Check Torn history");
-            return;
-          }
-          $btn.text("Error!").css("color", "#ef5350");
-          console.error("Vault sell error:", e);
-          setTimeout(() => {
-            $btn.text("Sell").prop("disabled", false);
-          }, 2e3);
-        }
-      });
+      bindQuickExecution(sym, price, $execute, $input, $unit, stock, null);
       $input.on("keypress", function(e) {
         if (e.which === 13 && !$execute.prop("disabled")) $execute.click();
       });
@@ -9086,8 +9094,8 @@ P&L: ${formatMoney(trade.pnl)}`)) {
         }
         const stockRows3 = Object.entries(stockSummary).sort((a, b) => b[1].buyValue + b[1].sellValue - (a[1].buyValue + a[1].sellValue)).map(([sym, data]) => {
           const stockPL = plData2.perStock[sym];
-          const unrealizedPL = stockPL ? stockPL.unrealizedPL : 0;
-          const unrealizedColor = unrealizedPL >= 0 ? "#8bc34a" : "#ef5350";
+          const unrealizedPL = stockPL?.unrealizedPL ?? null;
+          const unrealizedColor = unrealizedPL === null ? "inherit" : unrealizedPL >= 0 ? "#8bc34a" : "#ef5350";
           const realizedColor = data.profit >= 0 ? "#8bc34a" : "#ef5350";
           return `<tr>
                     <td style="font-weight:bold;">${sym}</td>
@@ -9096,7 +9104,7 @@ P&L: ${formatMoney(trade.pnl)}`)) {
                     <td style="text-align:right;">${formatMoney(data.buyValue)}</td>
                     <td style="text-align:right;">${formatMoney(data.sellValue)}</td>
                     <td style="text-align:right; color:${realizedColor};">${data.profit >= 0 ? "+" : ""}${formatMoney(data.profit)}</td>
-                    <td style="text-align:right; color:${unrealizedColor};">${stockPL ? (unrealizedPL >= 0 ? "+" : "") + formatMoney(unrealizedPL) : "-"}</td>
+                    <td style="text-align:right; color:${unrealizedColor};">${unrealizedPL === null ? "Unknown" : (unrealizedPL >= 0 ? "+" : "") + formatMoney(unrealizedPL)}</td>
                 </tr>`;
         }).join("");
         const txRows2 = sortedTx2.slice(0, 200).map((tx) => {
@@ -9161,14 +9169,14 @@ P&L: ${formatMoney(trade.pnl)}`)) {
                     <span class="tx-summary-value" style="color:#ff9800;">${formatMoney(periodFees)}</span>
                     <span class="tx-summary-sub">0.1% sell fee</span>
                 </div>
-                <div class="tx-summary-card ${plData.unrealizedPL >= 0 ? "pl-positive" : "pl-negative"}">
+                <div class="tx-summary-card ${plData.hasIncompleteData ? "" : plData.unrealizedPL >= 0 ? "pl-positive" : "pl-negative"}">
                     <span class="tx-summary-label">Unrealized P&L (Total)</span>
-                    <span class="tx-summary-value">${plData.unrealizedPL >= 0 ? "+" : ""}${formatMoney(plData.unrealizedPL)}</span>
-                    <span class="tx-summary-sub">${plData.unrealizedPLPercent >= 0 ? "+" : ""}${plData.unrealizedPLPercent.toFixed(2)}%</span>
+                    <span class="tx-summary-value">${plData.hasIncompleteData ? "Unknown" : (plData.unrealizedPL >= 0 ? "+" : "") + formatMoney(plData.unrealizedPL)}</span>
+                    <span class="tx-summary-sub">${plData.hasIncompleteData ? "Incomplete purchase history" : (plData.unrealizedPLPercent >= 0 ? "+" : "") + plData.unrealizedPLPercent.toFixed(2) + "%"}</span>
                 </div>
                 <div class="tx-summary-card">
                     <span class="tx-summary-label">Cost Basis (Total)</span>
-                    <span class="tx-summary-value">${formatMoney(plData.totalCostBasis)}</span>
+                    <span class="tx-summary-value">${plData.hasIncompleteData ? "Unknown" : formatMoney(plData.totalCostBasis)}</span>
                     <span class="tx-summary-sub">Current holdings</span>
                 </div>
             </div>
@@ -9295,13 +9303,25 @@ P&L: ${formatMoney(trade.pnl)}`)) {
       $("#alfa-modal-overlay").remove();
     }
     function parseTornNumber(val) {
-      if (typeof val !== "string") return 0;
-      val = val.trim().toLowerCase();
-      if (!val) return 0;
-      if (val.endsWith("k")) return parseFloat(val.replace("k", "")) * 1e3;
-      if (val.endsWith("m")) return parseFloat(val.replace("m", "")) * 1e6;
-      if (val.endsWith("b")) return parseFloat(val.replace("b", "")) * 1e9;
-      return parseFloat(val.replace(/,/g, ""));
+      const input = String(val ?? "").trim();
+      if (!input) return 0;
+      const parts = /^\$?\s*((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)\s*([kmb]?)$/i.exec(input);
+      if (!parts) return NaN;
+      const scale = { "": 1, k: 1e3, m: 1e6, b: 1e9 }[parts[2].toLowerCase()];
+      const amount = Number(parts[1].replace(/,/g, "")) * scale;
+      return Number.isSafeInteger(Math.round(amount * 100)) ? amount : NaN;
+    }
+    function applyKeepAmount(input) {
+      if (!input) return true;
+      const amount = parseTornNumber(input.value);
+      if (!Number.isFinite(amount) || Math.abs(amount * 100 - Math.round(amount * 100)) > 1e-6) {
+        input.setCustomValidity("Enter a cash amount such as 1m or $1,000,000. Your saved reserve is unchanged.");
+        input.reportValidity();
+        return false;
+      }
+      input.setCustomValidity("");
+      vaultConfig.keepAmount = Math.round(amount * 100) / 100;
+      return true;
     }
     function formatMoney(amount) {
       return "$" + amount.toLocaleString("en-US", { minimumFractionDigits: 0, maximumFractionDigits: 2 });
@@ -9347,7 +9367,7 @@ P&L: ${formatMoney(trade.pnl)}`)) {
     }
     function getMoneyFast() {
       let dataMoney = $("#user-money").attr("data-money");
-      if (dataMoney) return parseFloat(dataMoney);
+      if (dataMoney) return parseTornNumber(dataMoney);
       let textMoney = $("#user-money").text();
       return textMoney ? parseTornNumber(textMoney) : 0;
     }
@@ -9407,20 +9427,25 @@ P&L: ${formatMoney(trade.pnl)}`)) {
       if (cols.length >= 5) return parseFloat($(cols[4]).text().replace(/,/g, "")) || 0;
       return 0;
     }
+    // A successful order can precede Torn updating the row. Refocusing must
+    // not restore a pre-sale balance and make protected shares sellable.
+    const awaitingShareUpdate = new Set();
     function invalidateShareCache(sym) {
-      if (sym) delete localShareCache[sym];
-      else localShareCache = {};
+      for (const id of sym ? [sym] : Object.keys(localShareCache)) {
+        if (awaitingShareUpdate.has(id) && getOwnedSharesFromDom(id) !== localShareCache[id]) continue;
+        awaitingShareUpdate.delete(id);
+        delete localShareCache[id];
+      }
     }
     function getOwnedShares(id, opts2 = {}) {
-      if (!opts2.forceDom && localShareCache[id] !== void 0) return localShareCache[id];
-      const n = getOwnedSharesFromDom(id);
-      localShareCache[id] = n;
-      return n;
+      if (opts2.forceDom) invalidateShareCache(id);
+      if (localShareCache[id] === void 0) localShareCache[id] = getOwnedSharesFromDom(id);
+      return localShareCache[id];
     }
-    function updateLocalCache(sym, amt) {
+    function updateLocalCache(sym, amt, current = getOwnedShares(sym)) {
       delete withdrawalHoldings[sym];
-      const current = localShareCache[sym] !== void 0 ? localShareCache[sym] : getOwnedSharesFromDom(sym);
       localShareCache[sym] = Math.max(0, current + amt);
+      awaitingShareUpdate.add(sym);
     }
     function getSharePriceFromRow($row) {
       if (!$row || !$row.length) return 0;
@@ -9475,6 +9500,7 @@ P&L: ${formatMoney(trade.pnl)}`)) {
       const body = new URLSearchParams();
       body.set("stockId", tradeId);
       body.set("amount", String(amt));
+      const ownedBeforeOrder = getOwnedShares(symb);
       pendingTrades.add(symb);
       try {
         let data;
@@ -9499,7 +9525,7 @@ P&L: ${formatMoney(trade.pnl)}`)) {
           throw error;
         }
         if (!data.success || data.success === "0") throw new Error(data.message || data.text || "Trade failed");
-        updateLocalCache(symb, step === "buyShares" ? amt : -amt);
+        updateLocalCache(symb, step === "buyShares" ? amt : -amt, ownedBeforeOrder);
         return data;
       } finally {
         pendingTrades.delete(symb);
@@ -9553,28 +9579,6 @@ P&L: ${formatMoney(trade.pnl)}`)) {
       } catch (e) {
         console.error("NW Error", e);
         return lastNwCache || { liquid: 0, pureCash: 0, wallet: 0, dailyBank: 0, bankActive: false, bankPrincipal: 0 };
-      }
-    }
-    async function fetchUserPortfolio() {
-      let key = localStorage.getItem("alfa_vault_apikey");
-      if (!key) return;
-      try {
-        const data = await tornApiFetch(`https://api.torn.com/user/?selections=stocks&key=${key}&ts=${Date.now()}`);
-        if (data.stocks) {
-          let idToSym = {};
-          for (let [sym, domId] of Object.entries(stockId)) {
-            idToSym[domId.replace("stock_", "")] = sym;
-          }
-          for (let [sID, sData] of Object.entries(data.stocks)) {
-            let sym = idToSym[sID];
-            if (sym) localShareCache[sym] = sData.total_shares || 0;
-          }
-          for (let sym of Object.keys(stockRows)) {
-            localShareCache[sym] = getOwnedSharesFromDom(sym);
-          }
-        }
-      } catch (e) {
-        console.error("Portfolio Sync Error", e);
       }
     }
     async function sellSmart(sym, shares) {
