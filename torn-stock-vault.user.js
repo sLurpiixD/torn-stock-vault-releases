@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         VaultPilot
 // @namespace    https://github.com/sLurpiixD/torn-stock-vault
-// @version      0.4.1
+// @version      0.4.2
 // @description  Put a share of each deposit toward a stock benefit, protect your progress, and preview gains or losses after fees before you sell.
 // @author       sLurpiixD
 // Original Smart Stock Vault by Noobler: https://greasyfork.org/en/scripts/564798-smart-stock-vault
@@ -3866,6 +3866,47 @@ P&L: ${formatMoney(trade.pnl)}`)) {
           return period;
       }
     }
+    // Display-only snapshot. Never replace the FIFO ledger or authorize a sale with an aggregate.
+    let portfolioSnapshot = null;
+    let snapshotRevision = 0;
+    let portfolioReadFailed = false;
+    async function refreshPortfolioCosts() {
+      const revision = ++snapshotRevision;
+      const key = localStorage.getItem("alfa_vault_apikey");
+      const player = pagePlayerId();
+      const stocks = await readWithdrawalStocks();
+      if (revision !== snapshotRevision || player !== pagePlayerId() ||
+          key !== localStorage.getItem("alfa_vault_apikey")) return;
+      portfolioReadFailed = !stocks || typeof stocks !== "object";
+      portfolioSnapshot = portfolioReadFailed ? null : {};
+      if (portfolioReadFailed) return;
+      invalidateShareCache();
+      for (const [id, stock] of Object.entries(stocks)) {
+        const sym = STOCK_ID_MAP[stock?.stock_id ?? id];
+        if (!sym) continue;
+        const shares = Number(stock?.total_shares);
+        if (shares === 0) continue;
+        const lots = currentHoldingLots(stock);
+        // All remaining lots contribute to the sum, even when their order is ambiguous.
+        const valid = Number.isSafeInteger(shares) && shares > 0 && lots.length > 0 &&
+          lots.every(lot => Number.isSafeInteger(lot.shares) && lot.shares > 0 &&
+            Number.isFinite(lot.pricePerShare) && lot.pricePerShare > 0) &&
+          lots.reduce((sum, lot) => sum + lot.shares, 0) === shares;
+        const cost = valid ? lots.reduce((sum, lot) => sum + lot.shares * lot.pricePerShare, 0) : null;
+        portfolioSnapshot[sym] = {shares, cost: Number.isFinite(cost) ? cost : null};
+      }
+    }
+    function portfolioCoverage(pl) {
+      const source = portfolioReadFailed ? "Current purchases unavailable. Using matched logs." :
+        pl.liveCount ? "Current purchase costs verified for " + pl.liveCount + " stocks." : "";
+      if (!pl.missing.length) return source ? '<div style="margin:6px 0;color:#ccc">' + source + '</div>' : "";
+      const known = pl.knownCount ? "Verified holdings only · Cost " + formatMoney(pl.knownCost) +
+        " · Unrealized P&amp;L " + formatMoney(pl.knownValue - pl.knownCost) : "No verified costs yet.";
+      return '<details style="margin:8px 0;color:#ffd180"><summary style="cursor:pointer">' +
+        known + ' · ' + pl.missing.length + ' unresolved</summary>' +
+        (source ? source + '<br>' : '') + pl.missing.join('<br>') +
+        '<br>Refresh Stocks if counts differ, then click Sync New.</details>';
+    }
     function calculatePortfolioPL() {
       const result = {
         totalCostBasis: 0,
@@ -3875,7 +3916,8 @@ P&L: ${formatMoney(trade.pnl)}`)) {
         realizedPL: portfolioData.realizedPL,
         totalFees: 0,
         perStock: {},
-        hasIncompleteData: false
+        hasIncompleteData: false,
+        knownCost: 0, knownValue: 0, knownCount: 0, liveCount: 0, missing: []
       };
       const allSymbols = /* @__PURE__ */ new Set([
         ...Object.keys(portfolioData.costBasis),
@@ -3893,11 +3935,26 @@ P&L: ${formatMoney(trade.pnl)}`)) {
         const actualShares = getOwnedShares(sym);
         const currentPrice = getPrice(sym);
         const currentValue = actualShares * currentPrice;
-        if (actualShares <= 0 && basis.totalBought === 0 && basis.realizedPL === 0) continue;
+        const live = portfolioSnapshot?.[sym];
+        if (actualShares <= 0 && !live && basis.totalBought === 0 && basis.realizedPL === 0) continue;
         const trackedShares = Math.max(0, basis.totalShares);
-        const incomplete = actualShares > 0 && !validHoldingBasis(basis, actualShares);
-        const costBasisForHoldings = incomplete ? null : actualShares > 0 ?
+        const mismatch = live && live.shares !== actualShares;
+        const useLive = live && !mismatch && live.cost > 0;
+        const incomplete = !!mismatch || (actualShares > 0 && !useLive && !validHoldingBasis(basis, actualShares));
+        const costBasisForHoldings = incomplete ? null : useLive ? live.cost : actualShares > 0 ?
           basis.lots.reduce((sum, lot) => sum + lot.shares * lot.pricePerShare, 0) : 0;
+        if (incomplete) {
+          const ticker = /^[A-Z0-9]{1,8}$/.test(sym) ? sym : "Stock";
+          result.missing.push(ticker + " · " + (mismatch ?
+            "Torn " + live.shares + " shares, page " + actualShares :
+            "held " + actualShares + ", logged " + Number(trackedShares) + " · incomplete purchase costs"));
+          result.hasIncompleteData = true;
+        } else if (actualShares > 0) {
+          result.knownCount++;
+          if (useLive) result.liveCount++;
+          result.knownCost += costBasisForHoldings;
+          result.knownValue += currentValue;
+        }
         const avgCostPerShare = incomplete ? null : actualShares > 0 ? costBasisForHoldings / actualShares : 0;
         const unrealizedPL = incomplete ? null : currentValue - costBasisForHoldings;
         const unrealizedPLPercent = incomplete ? null : costBasisForHoldings > 0 ? unrealizedPL / costBasisForHoldings * 100 : 0;
@@ -3916,8 +3973,7 @@ P&L: ${formatMoney(trade.pnl)}`)) {
           hasIncompleteData: incomplete
         };
         if (actualShares > 0) {
-          if (incomplete) result.hasIncompleteData = true;
-          else result.totalCostBasis += costBasisForHoldings;
+          if (!incomplete) result.totalCostBasis += costBasisForHoldings;
           result.totalCurrentValue += currentValue;
         }
       }
@@ -3930,6 +3986,12 @@ P&L: ${formatMoney(trade.pnl)}`)) {
       for (const tx of portfolioData.transactions) {
         result.totalFees += stockSellFee(tx);
       }
+      return result;
+    }
+    async function syncPortfolioView(full, status) {
+      const result = await (full ? fullPortfolioSync(status) : incrementalPortfolioSync(status));
+      status("Checking current stock purchases...");
+      await refreshPortfolioCosts();
       return result;
     }
     let fullSyncInFlight = null;
@@ -4909,6 +4971,10 @@ P&L: ${formatMoney(trade.pnl)}`)) {
         $(`#settings-tab-${tab}`).show();
       });
       $("#settings-apikey").on("keyup change", function() {
+        if (localStorage.getItem("alfa_vault_apikey") !== $(this).val().trim()) {
+          snapshotRevision++;
+          portfolioSnapshot = null;
+        }
         localStorage.setItem("alfa_vault_apikey", $(this).val().trim());
         if ($(this).val().trim()) {
           $("#settings-api-status").html('<span style="color:#ffd54f;">Key updated - click Validate to test</span>');
@@ -5596,7 +5662,7 @@ P&L: ${formatMoney(trade.pnl)}`)) {
       let plData, hasPortfolioData, lastSyncDate, currentPeriod, periodPL;
       if (!minimalMode && (mod.portfolio || mod.stocks)) {
         plData = calculatePortfolioPL();
-        hasPortfolioData = portfolioData.transactions.length > 0;
+        hasPortfolioData = portfolioData.transactions.length > 0 || plData.liveCount > 0;
         lastSyncDate = portfolioData.lastFullSync > 0 ? new Date(portfolioData.lastFullSync).toLocaleDateString() : "Never";
         currentPeriod = localStorage.getItem("alfa_pl_period") || "all";
         periodPL = calculatePeriodPL(currentPeriod);
@@ -5780,6 +5846,7 @@ P&L: ${formatMoney(trade.pnl)}`)) {
                         <span class="vault-pl-value">${portfolioData.transactions.length}</span>
                     </div>
                 </div>
+                ${portfolioCoverage(plData)}
                 <div class="vault-pl-actions">
                     <button id="vault-pl-sync" class="alfa-mini-btn" style="border-color:#caa14a; color:#caa14a;">Sync New</button>
                     <button id="vault-pl-full-sync" class="alfa-mini-btn" style="border-color:#ff9800; color:#ff9800;">Full Sync</button>
@@ -5976,13 +6043,11 @@ P&L: ${formatMoney(trade.pnl)}`)) {
         const btn = $(this);
         const status = $("#vault-status");
         btn.prop("disabled", true).text("Syncing...");
-        const syncResult = await incrementalPortfolioSync((msg) => {
-          status.html(`<span style="color:#ffd54f;">${msg}</span>`);
-        });
-        updateVaultDisplay();
+        const syncResult = await syncPortfolioView(false, (msg) => status.text(msg));
+        updateVaultDisplay(true);
         const statusAfter = $("#vault-status");
         if (syncResult && !syncResult.success) {
-          statusAfter.html(`<span style="color:#ef5350;">${syncResult.error || "Sync failed"}</span>`);
+          statusAfter.text(syncResult.error || "Sync failed");
         }
         setTimeout(() => statusAfter.html(""), 4e3);
       });
@@ -5993,13 +6058,11 @@ P&L: ${formatMoney(trade.pnl)}`)) {
         const btn = $(this);
         const status = $("#vault-status");
         btn.prop("disabled", true).text("Syncing...");
-        const syncResult = await fullPortfolioSync((msg) => {
-          status.html(`<span style="color:#ffd54f;">${msg}</span>`);
-        });
-        updateVaultDisplay();
+        const syncResult = await syncPortfolioView(true, (msg) => status.text(msg));
+        updateVaultDisplay(true);
         const statusAfter = $("#vault-status");
         if (!syncResult.success) {
-          statusAfter.html(`<span style="color:#ef5350;">${syncResult.error || "Sync failed"}</span>`);
+          statusAfter.text(syncResult.error || "Sync failed");
         }
         setTimeout(() => statusAfter.html(""), 4e3);
       });
@@ -9180,9 +9243,10 @@ P&L: ${formatMoney(trade.pnl)}`)) {
                     <span class="tx-summary-sub">Current holdings</span>
                 </div>
             </div>
-        </div>
-        
-        <div class="tx-tab-content" id="tab-stocks" style="display:none;">
+            ${portfolioCoverage(plData)}
+            </div>
+
+            <div class="tx-tab-content" id="tab-stocks" style="display:none;">
             <div style="max-height:400px; overflow-y:auto;">
                 <table class="tx-table">
                     <thead>
@@ -9245,6 +9309,9 @@ P&L: ${formatMoney(trade.pnl)}`)) {
       });
       $("#tx-clear-btn").on("click", function() {
         if (confirm("This will clear ALL portfolio tracking data. You can re-sync at any time. Continue?")) {
+          snapshotRevision++;
+          portfolioSnapshot = null;
+          portfolioReadFailed = false;
           portfolioData = {
             transactions: [],
             lastSyncTimestamp: 0,
@@ -9388,6 +9455,10 @@ P&L: ${formatMoney(trade.pnl)}`)) {
         recalculateCostBasis();
       }
       renderVaultSection();
+      if (!snapshotRevision && portfolioData.transactions.length && !vaultConfig.minimalMode &&
+          vaultConfig.modules?.portfolio !== false && localStorage.getItem("alfa_vault_apikey")) {
+        refreshPortfolioCosts().then(() => updateVaultDisplay());
+      }
       if (!window.__smartVaultShareCacheHooked) {
         let applyExternalStockBuy = function(sym, shares) {
           const symbol = String(sym || "").toUpperCase();
@@ -9444,6 +9515,8 @@ P&L: ${formatMoney(trade.pnl)}`)) {
     }
     function updateLocalCache(sym, amt, current = getOwnedShares(sym)) {
       delete withdrawalHoldings[sym];
+      snapshotRevision++;
+      if (portfolioSnapshot) delete portfolioSnapshot[sym];
       localShareCache[sym] = Math.max(0, current + amt);
       awaitingShareUpdate.add(sym);
     }
